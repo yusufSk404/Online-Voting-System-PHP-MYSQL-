@@ -2,31 +2,35 @@
 session_start();
 require_once '../config/db.php';
 
+date_default_timezone_set('Asia/Kolkata');
+
 if (
     !isset($_SESSION['user_id']) ||
     ($_SESSION['role'] ?? '') !== 'voter'
 ) {
-    header("Location: ../login.php");
+    header('Location: ../login.php');
     exit;
 }
 
-$userId = (int) $_SESSION['user_id'];
-$name = $_SESSION['name'] ?? 'Voter';
+$userId = (int)$_SESSION['user_id'];
 
 function h($value) {
     return htmlspecialchars((string)($value ?? ''), ENT_QUOTES, 'UTF-8');
 }
 
 function formatDate($value) {
-    if (empty($value)) {
+    if (!$value) {
         return 'Not specified';
     }
 
     $time = strtotime($value);
-    return $time ? date('d M Y, h:i A', $time) : 'Not specified';
+
+    return $time
+        ? date('d M Y, h:i A', $time)
+        : 'Not specified';
 }
 
-function getCount($conn, $sql, $types = '', $params = []) {
+function countQuery($conn, $sql, $types = '', $params = []) {
     $stmt = $conn->prepare($sql);
 
     if (!$stmt) {
@@ -43,68 +47,121 @@ function getCount($conn, $sql, $types = '', $params = []) {
     }
 
     $result = $stmt->get_result();
-    $row = $result ? $result->fetch_assoc() : [];
+    $row = $result ? $result->fetch_assoc() : null;
+
     $stmt->close();
 
     return (int)($row['total'] ?? 0);
 }
 
-/* Dashboard statistics */
-$activeElections = getCount(
+/* ==========================================
+   1. VOTER PROFILE
+========================================== */
+
+$profile = [
+    'name' => ($_SESSION['name'] ?? 'Voter'),
+    'email' => '',
+    'college_id' => '',
+    'verification_status' => 'pending',
+    'profile_image' => '',
+    'created_at' => ''
+];
+
+$stmt = $conn->prepare(
+    "SELECT name, email, college_id, verification_status,
+            profile_image, created_at
+     FROM users
+     WHERE id = ? AND role = 'voter'
+     LIMIT 1"
+);
+
+if ($stmt) {
+    $stmt->bind_param('i', $userId);
+
+    if ($stmt->execute()) {
+        $row = $stmt->get_result()->fetch_assoc();
+
+        if ($row) {
+            $profile = array_merge($profile, $row);
+        }
+    }
+
+    $stmt->close();
+}
+
+$_SESSION['name'] = $profile['name'];
+
+$verification = strtolower(
+    $profile['verification_status'] ?: 'pending'
+);
+
+$verificationLabel = ucfirst($verification);
+
+/* ==========================================
+   2. DASHBOARD STATISTICS
+========================================== */
+
+$activeElections = countQuery(
     $conn,
     "SELECT COUNT(*) AS total
      FROM elections
      WHERE status = 'active'"
 );
 
-$completedElections = getCount(
+$completedElections = countQuery(
     $conn,
     "SELECT COUNT(*) AS total
      FROM elections
      WHERE status = 'completed'"
 );
 
-$votesSubmitted = getCount(
+$votesSubmitted = countQuery(
     $conn,
     "SELECT COUNT(*) AS total
      FROM votes
      WHERE voter_id = ?",
-    "i",
+    'i',
     [$userId]
 );
 
-$pendingElections = getCount(
+$pendingElections = countQuery(
     $conn,
     "SELECT COUNT(*) AS total
      FROM elections e
      WHERE e.status = 'active'
-       AND NOT EXISTS (
-           SELECT 1 FROM votes v
-           WHERE v.election_id = e.id
-             AND v.voter_id = ?
-       )",
-    "i",
+     AND NOT EXISTS (
+         SELECT 1
+         FROM votes v
+         WHERE v.election_id = e.id
+         AND v.voter_id = ?
+     )",
+    'i',
     [$userId]
 );
 
-/* Active elections */
+/* ==========================================
+   3. ACTIVE ELECTIONS
+========================================== */
+
 $elections = [];
 
-$sql = "SELECT e.*,
-        EXISTS (
-            SELECT 1
-            FROM votes v
-            WHERE v.voter_id = ?
-              AND v.election_id = e.id
-        ) AS already_voted
-        FROM elections e
-        WHERE e.status = 'active'
-        ORDER BY e.end_date ASC, e.id DESC";
+$sql = "
+    SELECT e.*,
+    EXISTS(
+        SELECT 1
+        FROM votes v
+        WHERE v.voter_id = ?
+        AND v.election_id = e.id
+    ) AS already_voted
+    FROM elections e
+    WHERE e.status = 'active'
+    ORDER BY e.end_date ASC, e.id DESC
+";
 
 $stmt = $conn->prepare($sql);
 
 if ($stmt) {
-    $stmt->bind_param("i", $userId);
+    $stmt->bind_param('i', $userId);
 
     if ($stmt->execute()) {
         $res = $stmt->get_result();
@@ -117,54 +174,50 @@ if ($stmt) {
     $stmt->close();
 }
 
-/* Upcoming Elections */
+/* ==========================================
+   4. UPCOMING ELECTIONS
+========================================== */
+
 $upcomingElections = [];
 
-$sql = "SELECT *
-        FROM elections
-        WHERE status = 'upcoming'
-          AND start_date > NOW()
-        ORDER BY start_date ASC";
+$res = $conn->query(
+    "SELECT *
+     FROM elections
+     WHERE status = 'upcoming'
+     AND start_date > NOW()
+     ORDER BY start_date ASC"
+);
 
-$stmt = $conn->prepare($sql);
-
-if ($stmt) {
-    if ($stmt->execute()) {
-        $res = $stmt->get_result();
-
-        while ($row = $res->fetch_assoc()) {
-            $upcomingElections[] = $row;
-        }
+if ($res) {
+    while ($row = $res->fetch_assoc()) {
+        $upcomingElections[] = $row;
     }
-
-    $stmt->close();
 }
 
-/* Voting history: candidate_id points to candidates.id */
+/* ==========================================
+   5. VOTING HISTORY
+========================================== */
+
 $history = [];
 
-$sql = "SELECT
-            e.title,
-            e.category,
-            e.status AS election_status,
-            v.voted_at,
-            u.name AS candidate_name
-        FROM votes v
-        INNER JOIN elections e
-            ON e.id = v.election_id
-        LEFT JOIN candidates c
-            ON c.id = v.candidate_id
-           AND c.election_id = v.election_id
-        LEFT JOIN users u
-            ON u.id = c.user_id
-        WHERE v.voter_id = ?
-        ORDER BY v.voted_at DESC
-        LIMIT 10";
-
-$stmt = $conn->prepare($sql);
+$stmt = $conn->prepare(
+    "SELECT
+        e.title,
+        e.category,
+        e.status AS election_status,
+        v.id AS vote_id,
+        v.voted_at,
+        v.election_id
+     FROM votes v
+     INNER JOIN elections e
+        ON e.id = v.election_id
+     WHERE v.voter_id = ?
+     ORDER BY v.voted_at DESC
+     LIMIT 20"
+);
 
 if ($stmt) {
-    $stmt->bind_param("i", $userId);
+    $stmt->bind_param('i', $userId);
 
     if ($stmt->execute()) {
         $res = $stmt->get_result();
@@ -177,48 +230,55 @@ if ($stmt) {
     $stmt->close();
 }
 
-/* Election results: match votes.candidate_id with candidates.id */
+/* ==========================================
+   6. ELECTION RESULTS
+========================================== */
+
 $resultsData = [];
 
-$sql = "SELECT
-            e.id AS election_id,
-            e.title AS election_title,
-            e.category,
-            e.status AS election_status,
-            e.end_date,
-            c.id AS candidate_id,
-            c.manifesto,
-            u.name AS candidate_name,
-            u.email AS candidate_email,
-            COALESCE(vc.vote_count, 0) AS vote_count,
-            COALESCE(et.total_votes, 0) AS total_votes
-        FROM elections e
-        INNER JOIN candidates c
-            ON c.election_id = e.id
-           AND c.status = 'approved'
-        INNER JOIN users u
-            ON u.id = c.user_id
-        LEFT JOIN (
-            SELECT election_id, candidate_id, COUNT(*) AS vote_count
-            FROM votes
-            GROUP BY election_id, candidate_id
-        ) vc
-            ON vc.election_id = e.id
-           AND vc.candidate_id = c.id
-        LEFT JOIN (
-            SELECT election_id, COUNT(*) AS total_votes
-            FROM votes
-            GROUP BY election_id
-        ) et
-            ON et.election_id = e.id
-        WHERE e.status IN ('active', 'completed')
-        ORDER BY e.id DESC, vote_count DESC, u.name ASC";
+$sql = "
+    SELECT
+        e.id AS election_id,
+        e.title AS election_title,
+        e.category,
+        e.status AS election_status,
+        c.id AS candidate_id,
+        u.name AS candidate_name,
+        COALESCE(vc.vote_count, 0) AS vote_count,
+        COALESCE(et.total_votes, 0) AS total_votes
 
-$stmt = $conn->prepare($sql);
+    FROM elections e
 
-if ($stmt && $stmt->execute()) {
-    $res = $stmt->get_result();
+    INNER JOIN candidates c
+        ON c.election_id = e.id
+        AND c.status = 'approved'
 
+    INNER JOIN users u
+        ON u.id = c.user_id
+
+    LEFT JOIN (
+        SELECT election_id, candidate_id, COUNT(*) AS vote_count
+        FROM votes
+        GROUP BY election_id, candidate_id
+    ) vc
+        ON vc.election_id = e.id
+        AND vc.candidate_id = c.id
+
+    LEFT JOIN (
+        SELECT election_id, COUNT(*) AS total_votes
+        FROM votes
+        GROUP BY election_id
+    ) et
+        ON et.election_id = e.id
+
+    WHERE e.status = 'completed'
+
+    ORDER BY e.id DESC, vote_count DESC, u.name ASC
+";
+
+$res = $conn->query($sql);
+
+if ($res) {
     while ($row = $res->fetch_assoc()) {
         $eid = (int)$row['election_id'];
 
@@ -227,7 +287,6 @@ if ($stmt && $stmt->execute()) {
                 'title' => $row['election_title'],
                 'category' => $row['category'],
                 'status' => $row['election_status'],
-                'end_date' => $row['end_date'],
                 'total_votes' => (int)$row['total_votes'],
                 'candidates' => []
             ];
@@ -235,21 +294,36 @@ if ($stmt && $stmt->execute()) {
 
         $resultsData[$eid]['candidates'][] = [
             'name' => $row['candidate_name'],
-            'email' => $row['candidate_email'],
-            'votes' => (int)$row['vote_count'],
-            'manifesto' => $row['manifesto']
+            'votes' => (int)$row['vote_count']
         ];
     }
-
-    $stmt->close();
-} elseif ($stmt) {
-    $stmt->close();
-    error_log('VotePortal: voter dashboard results query failed.');
 }
 
-/* Show latest four elections */
 $resultsData = array_slice($resultsData, 0, 4, true);
+
+/* ==========================================
+   7. PROFILE IMAGE
+========================================== */
+
+$profileImageUrl = '';
+
+if (!empty($profile['profile_image'])) {
+    $safeImage = str_replace(
+        '\\',
+        '/',
+        $profile['profile_image']
+    );
+
+    if (
+        strpos($safeImage, 'uploads/profiles/') === 0 &&
+        strpos($safeImage, '..') === false
+    ) {
+        $profileImageUrl = '../' . $safeImage;
+    }
+}
+
 ?>
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -269,7 +343,8 @@ $resultsData = array_slice($resultsData, 0, 4, true);
     --muted: #78716C;
     --soft: #FFEDD5;
     --green: #166534;
-    --green-bg: #DCFCE7;
+    --shadow: 0 12px 30px rgba(124,45,18,.07);
+    --soft-shadow: 0 5px 18px rgba(124,45,18,.045);
 }
 
 * {
@@ -283,8 +358,13 @@ html {
 }
 
 body {
-    font-family: Arial, sans-serif;
-    background: var(--bg);
+    font-family: Arial, Helvetica, sans-serif;
+    background: linear-gradient(
+        180deg,
+        #FFF7ED 0%,
+        #FFFAF5 42%,
+        #FFF7ED 100%
+    );
     color: var(--text);
     min-height: 100vh;
 }
@@ -293,14 +373,17 @@ a {
     text-decoration: none;
 }
 
+/* NAVBAR */
+
 .navbar {
-    background: white;
+    background: #FFFFFF;
     padding: 18px 6%;
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 20px;
     border-bottom: 1px solid var(--border);
+    box-shadow: 0 4px 18px rgba(124,45,18,.035);
     position: sticky;
     top: 0;
     z-index: 10;
@@ -308,7 +391,7 @@ a {
 
 .logo {
     font-size: 25px;
-    font-weight: bold;
+    font-weight: 800;
     color: var(--dark);
 }
 
@@ -327,6 +410,13 @@ a {
     color: var(--primary);
     font-size: 13px;
     font-weight: bold;
+    padding: 9px 10px;
+    border-radius: 8px;
+    transition: .2s ease;
+}
+
+.nav-links a:hover {
+    background: var(--soft);
 }
 
 .nav-links .logout {
@@ -336,23 +426,27 @@ a {
     border-radius: 8px;
 }
 
+/* MAIN CONTAINER */
+
 .container {
     max-width: 1200px;
     margin: 30px auto;
     padding: 0 22px;
 }
 
+/* WELCOME */
+
 .welcome {
-    background: linear-gradient(120deg, white, #FFF0DF);
+    background: linear-gradient(120deg, #FFFFFF, #FFF0DF);
     padding: 35px;
     border: 1px solid var(--border);
     border-radius: 18px;
-    margin-bottom: 25px;
+    margin-bottom: 22px;
+    box-shadow: var(--shadow);
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 25px;
-    box-shadow: 0 8px 25px rgba(154,52,18,.04);
 }
 
 .welcome-label {
@@ -393,6 +487,68 @@ a {
     font-size: 43px;
 }
 
+/* COMMON CARDS */
+
+.identity-card,
+.panel,
+.stat-card,
+.election-card,
+.result-card,
+.quick-card {
+    background: white;
+    border: 1px solid var(--border);
+    border-radius: 15px;
+    box-shadow: var(--soft-shadow);
+    transition: box-shadow .2s ease, transform .2s ease;
+}
+
+/* COLLEGE ID */
+
+.identity-card {
+    padding: 22px 25px;
+    margin-bottom: 28px;
+    box-shadow: var(--shadow);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 18px;
+}
+
+.identity-label {
+    color: var(--muted);
+    font-size: 12px;
+    margin-bottom: 7px;
+}
+
+.identity-value {
+    font-size: 18px;
+    font-weight: bold;
+    overflow-wrap: anywhere;
+}
+
+.verification-badge {
+    display: inline-block;
+    padding: 9px 13px;
+    border-radius: 20px;
+    font-size: 12px;
+    font-weight: bold;
+    white-space: nowrap;
+    background: #FEF3C7;
+    color: #92400E;
+}
+
+.verification-badge.verified {
+    background: #DCFCE7;
+    color: #166534;
+}
+
+.verification-badge.rejected {
+    background: #FEE2E2;
+    color: #991B1B;
+}
+
+/* STATISTICS */
+
 .stats-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -401,20 +557,11 @@ a {
 }
 
 .stat-card {
-    background: white;
-    border: 1px solid var(--border);
-    border-radius: 15px;
     padding: 23px;
-    box-shadow: 0 5px 18px rgba(154,52,18,.04);
-    transition: .2s;
 }
 
-.stat-card:hover {
-    transform: translateY(-3px);
-    box-shadow: 0 10px 25px rgba(154,52,18,.09);
-}
-
-.stat-icon {
+.stat-icon,
+.quick-icon {
     width: 43px;
     height: 43px;
     border-radius: 12px;
@@ -437,6 +584,8 @@ a {
     color: var(--muted);
     line-height: 1.5;
 }
+
+/* SECTION */
 
 .section {
     margin-bottom: 38px;
@@ -461,30 +610,18 @@ a {
     line-height: 1.6;
 }
 
-.text-link {
-    color: var(--primary);
-    font-size: 13px;
-    font-weight: bold;
-}
+/* GRIDS */
 
 .election-grid,
 .results-grid,
-.quick-grid {
+.quick-grid,
+.profile-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 20px;
 }
 
-.election-card,
-.result-card,
-.panel,
-.quick-card {
-    background: white;
-    border: 1px solid var(--border);
-    border-radius: 15px;
-    overflow: hidden;
-    box-shadow: 0 5px 20px rgba(154,52,18,.035);
-}
+/* ELECTION CARDS */
 
 .election-card {
     padding: 25px;
@@ -493,7 +630,7 @@ a {
 
 .election-card:hover {
     transform: translateY(-3px);
-    box-shadow: 0 10px 25px rgba(154,52,18,.08);
+    box-shadow: var(--shadow);
 }
 
 .status {
@@ -510,7 +647,7 @@ a {
 .status.approved,
 .status.completed {
     color: var(--green);
-    background: var(--green-bg);
+    background: #DCFCE7;
 }
 
 .status.upcoming {
@@ -552,6 +689,8 @@ a {
     font-weight: bold;
 }
 
+/* BUTTONS */
+
 .btn {
     display: inline-block;
     background: var(--primary);
@@ -562,6 +701,7 @@ a {
     font-size: 13px;
     font-weight: bold;
     cursor: pointer;
+    transition: .2s;
 }
 
 .btn:hover {
@@ -588,228 +728,398 @@ a {
     font-weight: bold;
 }
 
-.result-header {
-    padding: 22px 24px;
-    background: #FFFAF5;
-    border-bottom: 1px solid #F5E9DE;
+/* PROFILE */
+
+.panel {
+    padding: 23px;
 }
 
-.result-header h3 {
-    font-size: 20px;
-    margin-bottom: 7px;
-    overflow-wrap: anywhere;
-}
-
-.result-header p {
-    color: var(--muted);
-    font-size: 12px;
-}
-
-.result-body {
-    padding: 20px 24px;
-}
-
-.candidate-result {
-    padding: 15px 0;
-    border-bottom: 1px solid #F5E9DE;
-}
-
-.candidate-result:last-child {
-    border-bottom: none;
-}
-
-.candidate-line {
+.profile-top {
     display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 15px;
-    margin-bottom: 12px;
+    align-items: center;
+    gap: 18px;
+    margin-bottom: 20px;
 }
 
-.candidate-info {
-    min-width: 0;
+.avatar {
+    width: 76px;
+    height: 76px;
+    border-radius: 50%;
+    object-fit: cover;
+    border: 3px solid var(--border);
+    background: var(--soft);
 }
 
-.candidate-info strong {
-    display: block;
+.avatar-fallback {
+    width: 76px;
+    height: 76px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: var(--primary);
+    color: white;
+    font-size: 30px;
+    font-weight: bold;
+    border: 3px solid var(--soft);
+}
+
+.profile-top h3 {
+    font-size: 20px;
+    margin-bottom: 6px;
+}
+
+.profile-top p {
+    color: var(--muted);
     font-size: 13px;
-    margin-bottom: 7px;
+}
+
+.profile-field {
+    padding: 15px;
+    background: #FFFCF8;
+    border: 1px solid #F5E7D8;
+    border-radius: 10px;
     overflow-wrap: anywhere;
 }
 
-.candidate-info span {
+.profile-field small {
     display: block;
-    font-size: 11px;
     color: var(--muted);
+    margin-bottom: 7px;
 }
 
-.leader-text {
-    color: var(--primary) !important;
-    font-weight: bold;
+.profile-field strong {
+    font-size: 14px;
 }
 
-.vote-total {
-    color: var(--primary);
+.profile-actions {
+    margin-top: 18px;
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+/* COUNTDOWN */
+
+.countdown {
+    margin-top: 12px;
+    background: #FFFCF8;
+    border: 1px solid #F5E7D8;
+    border-radius: 9px;
+    padding: 10px;
+    color: var(--dark);
     font-size: 12px;
     font-weight: bold;
-    white-space: nowrap;
 }
 
-.progress-track {
-    height: 8px;
-    background: #F5E7DA;
-    border-radius: 20px;
-    overflow: hidden;
+.countdown.expired {
+    color: #991B1B;
+    background: #FEF2F2;
+    border-color: #FECACA;
 }
 
-.progress-fill {
-    height: 100%;
-    background: var(--accent);
-    border-radius: 20px;
+
+/* EMPTY STATES */
+
+.empty {
+    background: white;
+    border: 1px dashed var(--border);
+    border-radius: 15px;
+    padding: 38px 20px;
+    text-align: center;
+    box-shadow: var(--soft-shadow);
 }
 
-.result-footer {
-    padding: 15px 24px;
+.empty h3 {
+    font-size: 19px;
+    margin-bottom: 9px;
+    color: var(--dark);
+}
+
+.empty p {
+    font-size: 13px;
     color: var(--muted);
-    border-top: 1px solid #F5E9DE;
-    font-size: 11px;
     line-height: 1.7;
 }
 
-.table-wrap {
+/* TABLE */
+
+.table-wrapper {
     width: 100%;
     overflow-x: auto;
 }
 
-.history-table {
+.data-table {
     width: 100%;
     border-collapse: collapse;
     min-width: 650px;
 }
 
-.history-table th {
-    background: #FFFAF5;
+.data-table th {
+    background: #FFF7ED;
+    color: var(--dark);
+    padding: 15px;
     text-align: left;
-    padding: 15px 18px;
-    font-size: 11px;
-    color: var(--muted);
-    text-transform: uppercase;
+    font-size: 12px;
     border-bottom: 1px solid var(--border);
 }
 
-.history-table td {
-    padding: 17px 18px;
+.data-table td {
+    padding: 16px 15px;
     border-bottom: 1px solid #F5E9DE;
-    font-size: 12px;
-    vertical-align: middle;
+    font-size: 13px;
+    color: var(--text);
 }
 
-.history-table tr:last-child td {
+.data-table tr:last-child td {
     border-bottom: none;
 }
 
-.muted {
+.data-table tbody tr:hover {
+    background: #FFFCF8;
+}
+
+/* RESULTS */
+
+.result-card {
+    padding: 23px;
+    overflow: hidden;
+}
+
+.result-header h3 {
+    font-size: 20px;
+    margin: 5px 0 7px;
+}
+
+.result-header p {
     color: var(--muted);
-    font-size: 11px;
-    margin-top: 5px;
-}
-
-.empty {
-    background: white;
-    border: 1px dashed #FDBA74;
-    border-radius: 14px;
-    padding: 38px 20px;
-    text-align: center;
-    color: var(--muted);
-    line-height: 1.8;
-    grid-column: 1 / -1;
-}
-
-.empty-icon {
-    font-size: 32px;
-    margin-bottom: 10px;
-}
-
-.empty h3 {
-    color: var(--text);
-    font-size: 18px;
-    margin-bottom: 6px;
-}
-
-.empty p {
     font-size: 13px;
 }
 
-.quick-card {
-    padding: 21px;
+.result-total {
+    background: #FFF7ED;
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 16px;
+    margin: 19px 0;
     display: flex;
     align-items: center;
-    gap: 15px;
+    gap: 12px;
+}
+
+.result-total strong {
+    font-size: 27px;
+    color: var(--primary);
+}
+
+.result-total span {
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.candidate-results {
+    display: flex;
+    flex-direction: column;
+    gap: 19px;
+}
+
+.candidate-result-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 9px;
+    font-size: 12px;
+}
+
+.candidate-result-top > span {
+    overflow-wrap: anywhere;
+}
+
+.candidate-result-top > strong {
+    white-space: nowrap;
+}
+
+.winner-label {
+    display: inline-block;
+    color: var(--green);
+    background: #DCFCE7;
+    border-radius: 20px;
+    padding: 4px 7px;
+    font-size: 10px;
+    margin-left: 5px;
+}
+
+.progress-track {
+    height: 9px;
+    border-radius: 20px;
+    background: #F5E9DE;
+    overflow: hidden;
+    margin-bottom: 6px;
+}
+
+.progress-fill {
+    height: 100%;
+    border-radius: 20px;
+    background: linear-gradient(
+        90deg,
+        #C2410C,
+        #F97316
+    );
+}
+
+.candidate-result small {
+    color: var(--muted);
+    font-size: 11px;
+}
+
+/* QUICK ACCESS */
+
+.quick-card {
+    padding: 22px;
+    display: block;
     color: var(--text);
-    transition: .2s;
 }
 
 .quick-card:hover {
-    border-color: #FDBA74;
-    transform: translateY(-2px);
+    transform: translateY(-3px);
+    box-shadow: var(--shadow);
 }
 
-.quick-icon {
-    width: 47px;
-    height: 47px;
-    flex-shrink: 0;
-    border-radius: 13px;
-    background: var(--soft);
-    display: grid;
-    place-items: center;
-    font-size: 23px;
+.quick-card h3 {
+    font-size: 17px;
+    margin-bottom: 8px;
 }
 
-.quick-card strong {
-    display: block;
-    font-size: 14px;
-    margin-bottom: 6px;
-}
-
-.quick-card span {
-    display: block;
-    font-size: 12px;
-    color: var(--muted);
-    line-height: 1.6;
-}
-
-.footer {
-    text-align: center;
-    padding: 25px;
+.quick-card p {
     color: var(--muted);
     font-size: 13px;
+    line-height: 1.7;
+    margin-bottom: 15px;
 }
 
+.quick-card > span {
+    color: var(--primary);
+    font-size: 12px;
+    font-weight: bold;
+}
+
+/* HELP AND SUPPORT */
+
+.help-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 17px;
+}
+
+.help-card {
+    background: white;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 22px;
+    box-shadow: var(--soft-shadow);
+}
+
+.help-icon {
+    width: 42px;
+    height: 42px;
+    background: var(--soft);
+    border-radius: 11px;
+    display: grid;
+    place-items: center;
+    font-size: 21px;
+    margin-bottom: 14px;
+}
+
+.help-card h3 {
+    font-size: 16px;
+    margin-bottom: 8px;
+}
+
+.help-card p {
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.7;
+}
+
+.support-contact {
+    margin-top: 18px;
+    padding: 24px;
+    background: #FFF0DF;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+}
+
+.support-contact h3 {
+    color: var(--dark);
+    font-size: 17px;
+    margin-bottom: 8px;
+}
+
+.support-contact p {
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.7;
+}
+
+/* FOOTER */
+
+.footer {
+    background: white;
+    border-top: 1px solid var(--border);
+    text-align: center;
+    padding: 24px 15px;
+    margin-top: 45px;
+}
+
+.footer p {
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.8;
+}
+
+.footer strong {
+    color: var(--dark);
+}
+
+/* RESPONSIVE DESIGN */
+
 @media (max-width: 900px) {
+
     .stats-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
+
+    .nav-links {
+        gap: 8px;
+    }
+
 }
 
 @media (max-width: 650px) {
+
     .navbar {
-        padding: 16px 5%;
+        padding: 15px 5%;
         align-items: flex-start;
         flex-direction: column;
-        gap: 14px;
     }
 
     .nav-links {
-        gap: 15px;
+        width: 100%;
+        gap: 5px;
+    }
+
+    .nav-links a {
+        font-size: 11px;
+        padding: 8px;
     }
 
     .container {
-        margin: 20px auto;
         padding: 0 14px;
+        margin-top: 20px;
     }
 
     .welcome {
-        padding: 24px 20px;
+        padding: 24px;
     }
 
     .welcome h1 {
@@ -820,15 +1130,29 @@ a {
         display: none;
     }
 
-    .stats-grid,
-    .election-grid,
-    .results-grid,
-    .quick-grid {
-        grid-template-columns: 1fr;
+    .identity-card {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+
+    .stats-grid {
+        gap: 11px;
     }
 
     .stat-card {
-        padding: 19px;
+        padding: 16px;
+    }
+
+    .stat-number {
+        font-size: 26px;
+    }
+
+    .election-grid,
+    .results-grid,
+    .quick-grid,
+    .profile-grid,
+    .help-grid {
+        grid-template-columns: 1fr;
     }
 
     .section-heading h2 {
@@ -839,53 +1163,90 @@ a {
         padding: 20px;
     }
 
-    .result-header,
-    .result-body,
-    .result-footer {
-        padding-left: 18px;
-        padding-right: 18px;
-    }
 }
+
+@media (max-width: 380px) {
+
+    .stats-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .election-meta {
+        grid-template-columns: 1fr;
+    }
+
+}
+
 </style>
 </head>
-
 <body>
 
 <header class="navbar">
-    <a href="dashboard.php" class="logo">Vote<span>Portal</span></a>
+
+    <a href="dashboard.php" class="logo">
+        Vote<span>Portal</span>
+    </a>
 
     <nav class="nav-links">
+        <a href="#profile">My Profile</a>
         <a href="#elections">Active Elections</a>
         <a href="#upcoming">Upcoming Elections</a>
-        <a href="#results">Election Results</a>
         <a href="#history">Voting History</a>
+        <a href="#help">Help &amp; Support</a>
         <a href="../logout.php" class="logout">Logout</a>
     </nav>
+
 </header>
 
 <main class="container">
 
-    <!-- Welcome -->
+    <!-- WELCOME -->
+
     <section class="welcome">
+
         <div>
             <div class="welcome-label">VOTER PORTAL</div>
 
             <h1>
-                Welcome, <span><?= h($name) ?>!</span>
+                Welcome,
+                <span><?= h($profile['name']) ?>!</span>
             </h1>
 
             <p>
-                Explore active elections, review candidate standings,
-                cast your vote and keep track of your voting history
+                Explore active elections, review election information,
+                cast your vote and keep track of your participation
                 from one place.
             </p>
         </div>
 
         <div class="welcome-icon">🗳️</div>
+
     </section>
 
-    <!-- Statistics -->
+    <!-- COLLEGE ID -->
+
+    <section class="identity-card">
+
+        <div>
+            <div class="identity-label">Your College ID Number</div>
+
+            <div class="identity-value">
+                <?= $profile['college_id'] !== ''
+                    ? h($profile['college_id'])
+                    : 'Not added yet' ?>
+            </div>
+        </div>
+
+        <span class="verification-badge <?= h($verification) ?>">
+            <?= h($verificationLabel) ?> Verification
+        </span>
+
+    </section>
+
+    <!-- STATISTICS -->
+
     <section class="stats-grid">
+
         <article class="stat-card">
             <div class="stat-icon">🗳️</div>
             <div class="stat-number"><?= $activeElections ?></div>
@@ -909,96 +1270,215 @@ a {
             <div class="stat-number"><?= $completedElections ?></div>
             <div class="stat-label">Completed Elections</div>
         </article>
+
     </section>
 
-    <!-- Active Elections -->
-    <section class="section" id="elections">
+    <!-- MY PROFILE -->
+
+    <section class="section" id="profile">
+
         <div class="section-heading">
             <div>
-                <h2>Active Elections</h2>
-                <p>Choose an election to view candidates and vote.</p>
+                <h2>My Profile</h2>
+                <p>Your registered account and identity details.</p>
             </div>
         </div>
 
-        <?php if (count($elections) > 0): ?>
+        <div class="panel">
+
+            <div class="profile-top">
+
+                <?php if ($profileImageUrl !== ''): ?>
+
+                    <img
+                        class="avatar"
+                        src="<?= h($profileImageUrl) ?>"
+                        alt="Profile picture"
+                    >
+
+                <?php else: ?>
+
+                    <div class="avatar-fallback">
+                        <?= h(strtoupper(substr($profile['name'], 0, 1))) ?>
+                    </div>
+
+                <?php endif; ?>
+
+                <div>
+                    <h3><?= h($profile['name']) ?></h3>
+                    <p>Voter Account</p>
+                </div>
+
+            </div>
+
+            <div class="profile-grid">
+
+                <div class="profile-field">
+                    <small>Full Name</small>
+                    <strong><?= h($profile['name']) ?></strong>
+                </div>
+
+                <div class="profile-field">
+                    <small>Email Address</small>
+                    <strong><?= h($profile['email']) ?></strong>
+                </div>
+
+                <div class="profile-field">
+                    <small>College ID</small>
+                    <strong>
+                        <?= $profile['college_id'] !== ''
+                            ? h($profile['college_id'])
+                            : 'Not added' ?>
+                    </strong>
+                </div>
+
+                <div class="profile-field">
+                    <small>Verification Status</small>
+                    <strong><?= h($verificationLabel) ?></strong>
+                </div>
+
+                <div class="profile-field">
+                    <small>Account Role</small>
+                    <strong>Voter</strong>
+                </div>
+
+                <div class="profile-field">
+                    <small>Registered On</small>
+                    <strong>
+                        <?= h(formatDate($profile['created_at'])) ?>
+                    </strong>
+                </div>
+
+            </div>
+
+        </div>
+
+    </section>
+
+    <!-- ACTIVE ELECTIONS -->
+
+    <section class="section" id="elections">
+
+        <div class="section-heading">
+            <div>
+                <h2>Active Elections</h2>
+                <p>
+                    See the remaining voting time and open an election
+                    to view candidates.
+                </p>
+            </div>
+        </div>
+
+        <?php if ($elections): ?>
+
             <div class="election-grid">
 
-                <?php foreach ($elections as $election): ?>
+                <?php foreach ($elections as $e): ?>
+
+                    <?php
+                    $alreadyVoted = (int)$e['already_voted'] === 1;
+                    ?>
+
                     <article class="election-card">
 
-                        <span class="status">
-                            ● Active Election
-                        </span>
+                        <span class="status">● Active Election</span>
 
-                        <h3><?= h($election['title']) ?></h3>
+                        <h3><?= h($e['title']) ?></h3>
 
                         <p>
                             <?= h(
-                                $election['description']
+                                $e['description']
                                 ?: 'Participate in this election and make your voice count.'
                             ) ?>
                         </p>
 
                         <div class="election-meta">
+
                             <div>
                                 <div class="meta-label">Category</div>
                                 <div class="meta-value">
-                                    <?= h($election['category'] ?: 'General') ?>
+                                    <?= h($e['category'] ?: 'General') ?>
                                 </div>
                             </div>
 
                             <div>
                                 <div class="meta-label">Voting Deadline</div>
                                 <div class="meta-value">
-                                    <?= h(formatDate($election['end_date'])) ?>
+                                    <?= h(formatDate($e['end_date'])) ?>
                                 </div>
                             </div>
+
                         </div>
 
-                        <?php if ((int)$election['already_voted'] === 1): ?>
+                        <div
+                            class="countdown"
+                            data-countdown
+                            data-end="<?= h(date('c', strtotime($e['end_date']))) ?>"
+                        >
+                            Calculating remaining time...
+                        </div>
+
+                        <?php if ($alreadyVoted): ?>
+
                             <span class="btn-disabled">
                                 ✓ Vote Already Submitted
                             </span>
+
+                        <?php elseif ($verification !== 'verified'): ?>
+
+                            <span class="btn-disabled">
+                                Voting locked: ID not verified
+                            </span>
+
                         <?php else: ?>
+
                             <a
                                 class="btn"
-                                href="vote.php?election_id=<?= (int)$election['id'] ?>"
+                                href="vote.php?election_id=<?= (int)$e['id'] ?>"
                             >
                                 View Candidates →
                             </a>
+
                         <?php endif; ?>
 
                     </article>
+
                 <?php endforeach; ?>
 
             </div>
+
         <?php else: ?>
+
             <div class="empty">
-                <div class="empty-icon">🗳️</div>
                 <h3>No Active Elections</h3>
                 <p>
                     There are no active elections at the moment.
                     Please check again later.
                 </p>
             </div>
+
         <?php endif; ?>
+
     </section>
 
-    <!-- Upcoming Elections -->
+    <!-- UPCOMING ELECTIONS -->
+
     <section class="section" id="upcoming">
 
         <div class="section-heading">
             <div>
                 <h2>Upcoming Elections</h2>
-                <p>Explore elections that are scheduled to start soon.</p>
+                <p>
+                    Check when the next elections are scheduled to begin.
+                </p>
             </div>
         </div>
 
-        <?php if (count($upcomingElections) > 0): ?>
+        <?php if ($upcomingElections): ?>
 
             <div class="election-grid">
 
-                <?php foreach ($upcomingElections as $upcoming): ?>
+                <?php foreach ($upcomingElections as $e): ?>
 
                     <article class="election-card">
 
@@ -1006,11 +1486,11 @@ a {
                             ● Upcoming Election
                         </span>
 
-                        <h3><?= h($upcoming['title']) ?></h3>
+                        <h3><?= h($e['title']) ?></h3>
 
                         <p>
                             <?= h(
-                                $upcoming['description']
+                                $e['description']
                                 ?: 'Get ready to participate in this upcoming election.'
                             ) ?>
                         </p>
@@ -1020,29 +1500,25 @@ a {
                             <div>
                                 <div class="meta-label">Category</div>
                                 <div class="meta-value">
-                                    <?= h($upcoming['category'] ?: 'General') ?>
+                                    <?= h($e['category'] ?: 'General') ?>
                                 </div>
                             </div>
 
                             <div>
                                 <div class="meta-label">Voting Starts</div>
                                 <div class="meta-value">
-                                    <?= h(formatDate($upcoming['start_date'])) ?>
+                                    <?= h(formatDate($e['start_date'])) ?>
                                 </div>
                             </div>
 
-                            <div>
-                                <div class="meta-label">Voting Ends</div>
-                                <div class="meta-value">
-                                    <?= h(formatDate($upcoming['end_date'])) ?>
-                                </div>
-                            </div>
+                        </div>
 
-                            <div>
-                                <div class="meta-label">Status</div>
-                                <div class="meta-value">Not Started</div>
-                            </div>
-
+                        <div
+                            class="countdown"
+                            data-countdown
+                            data-start="<?= h(date('c', strtotime($e['start_date']))) ?>"
+                        >
+                            Calculating start time...
                         </div>
 
                         <span class="btn-disabled">
@@ -1058,11 +1534,9 @@ a {
         <?php else: ?>
 
             <div class="empty">
-                <div class="empty-icon">📅</div>
                 <h3>No Upcoming Elections</h3>
                 <p>
                     There are no scheduled elections at the moment.
-                    Please check again later.
                 </p>
             </div>
 
@@ -1070,130 +1544,192 @@ a {
 
     </section>
 
-    <!-- Election Results -->
-    <section class="section" id="results">
+    <!-- VOTING HISTORY -->
+
+    <section class="section" id="history">
+
         <div class="section-heading">
             <div>
-                <h2>Election Results</h2>
+                <h2>My Voting History</h2>
                 <p>
-                    View current standings for active elections and final
-                    results for completed elections.
+                    View your previous voting activities and confirmation receipts.
                 </p>
             </div>
         </div>
 
-        <?php if (count($resultsData) > 0): ?>
+        <?php if ($history): ?>
+
+            <div class="panel">
+                <div class="table-wrapper">
+
+                    <table class="data-table">
+
+                        <thead>
+                            <tr>
+                                <th>Election</th>
+                                <th>Category</th>
+                                <th>Vote ID</th>
+                                <th>Voted On</th>
+                                <th>Status</th>
+                            </tr>
+                        </thead>
+
+                        <tbody>
+
+                            <?php foreach ($history as $item): ?>
+
+                                <tr>
+                                    <td>
+                                        <strong><?= h($item['title']) ?></strong>
+                                    </td>
+
+                                    <td>
+                                        <?= h($item['category'] ?: 'General') ?>
+                                    </td>
+
+                                    <td>
+                                        #<?= (int)$item['vote_id'] ?>
+                                    </td>
+
+                                    <td>
+                                        <?= h(formatDate($item['voted_at'])) ?>
+                                    </td>
+
+                                    <td>
+                                        <span class="status completed">
+                                            ✓ Vote Recorded
+                                        </span>
+                                    </td>
+                                </tr>
+
+                            <?php endforeach; ?>
+
+                        </tbody>
+
+                    </table>
+
+                </div>
+            </div>
+
+        <?php else: ?>
+
+            <div class="empty">
+                <h3>No Voting History Yet</h3>
+                <p>
+                    Your submitted votes will appear here after you
+                    participate in an election.
+                </p>
+            </div>
+
+        <?php endif; ?>
+
+    </section>
+
+
+    <!-- ELECTION RESULTS -->
+
+    <section class="section" id="results">
+
+        <div class="section-heading">
+            <div>
+                <h2>Election Results</h2>
+                <p>View the results of completed elections.</p>
+            </div>
+        </div>
+
+        <?php if ($resultsData): ?>
 
             <div class="results-grid">
 
-                <?php foreach ($resultsData as $resultElection): ?>
+                <?php foreach ($resultsData as $result): ?>
 
                     <?php
-                    $candidates = $resultElection['candidates'];
+                    $highestVotes = 0;
 
-                    usort($candidates, function ($a, $b) {
-                        return $b['votes'] <=> $a['votes'];
-                    });
-
-                    $highestVotes = count($candidates) > 0
-                        ? max(array_column($candidates, 'votes'))
-                        : 0;
-
-                    $leaders = array_filter(
-                        $candidates,
-                        function ($candidate) use ($highestVotes) {
-                            return $highestVotes > 0 &&
-                                   $candidate['votes'] === $highestVotes;
-                        }
-                    );
-
-                    $leaderCount = count($leaders);
+                    foreach ($result['candidates'] as $candidate) {
+                        $highestVotes = max(
+                            $highestVotes,
+                            $candidate['votes']
+                        );
+                    }
                     ?>
 
                     <article class="result-card">
 
                         <div class="result-header">
-                            <?php if ($resultElection['status'] === 'completed'): ?>
-                                <span class="status completed">Final Results</span>
-                            <?php else: ?>
-                                <span class="status">Current Standing</span>
-                            <?php endif; ?>
 
-                            <h3><?= h($resultElection['title']) ?></h3>
+                            <span class="status completed">
+                                Completed
+                            </span>
+
+                            <h3><?= h($result['title']) ?></h3>
 
                             <p>
-                                <?= h($resultElection['category'] ?: 'General Election') ?>
-                                · <?= (int)$resultElection['total_votes'] ?> total votes
+                                <?= h($result['category'] ?: 'General') ?>
                             </p>
+
                         </div>
 
-                        <div class="result-body">
+                        <div class="result-total">
+                            <strong>
+                                <?= (int)$result['total_votes'] ?>
+                            </strong>
+                            <span>Total Votes</span>
+                        </div>
 
-                            <?php foreach ($candidates as $candidate): ?>
+                        <div class="candidate-results">
+
+                            <?php foreach ($result['candidates'] as $candidate): ?>
 
                                 <?php
-                                $percentage = $resultElection['total_votes'] > 0
-                                    ? ($candidate['votes'] / $resultElection['total_votes']) * 100
+                                $percentage = $result['total_votes'] > 0
+                                    ? (
+                                        $candidate['votes'] /
+                                        $result['total_votes']
+                                    ) * 100
                                     : 0;
 
-                                $isLeader = (
+                                $isWinner = (
                                     $highestVotes > 0 &&
                                     $candidate['votes'] === $highestVotes
                                 );
                                 ?>
 
                                 <div class="candidate-result">
-                                    <div class="candidate-line">
-                                        <div class="candidate-info">
-                                            <strong>
-                                                <?= h($candidate['name']) ?>
 
-                                                <?php if ($isLeader): ?>
-                                                    <span class="leader-text">
-                                                        <?= $resultElection['status'] === 'completed'
-                                                            ? ' · Winner'
-                                                            : ' · Leading' ?>
-                                                    </span>
-                                                <?php endif; ?>
-                                            </strong>
+                                    <div class="candidate-result-top">
 
-                                            <span>
-                                                <?= number_format($percentage, 2) ?>% of votes
-                                            </span>
-                                        </div>
+                                        <span>
+                                            <?= h($candidate['name']) ?>
 
-                                        <span class="vote-total">
-                                            <?= (int)$candidate['votes'] ?>
-                                            <?= (int)$candidate['votes'] === 1
-                                                ? 'vote'
-                                                : 'votes' ?>
+                                            <?php if ($isWinner): ?>
+                                                <strong class="winner-label">
+                                                    Winner
+                                                </strong>
+                                            <?php endif; ?>
                                         </span>
+
+                                        <strong>
+                                            <?= $candidate['votes'] ?> votes
+                                        </strong>
+
                                     </div>
 
                                     <div class="progress-track">
                                         <div
                                             class="progress-fill"
-                                            style="width:<?= min(100, max(0, $percentage)) ?>%;"
+                                            style="width: <?= min(100, max(0, $percentage)) ?>%;"
                                         ></div>
                                     </div>
+
+                                    <small>
+                                        <?= number_format($percentage, 1) ?>%
+                                    </small>
+
                                 </div>
 
                             <?php endforeach; ?>
 
-                        </div>
-
-                        <div class="result-footer">
-                            <?php if ($resultElection['total_votes'] === 0): ?>
-                                No votes have been recorded for this election yet.
-                            <?php elseif ($resultElection['status'] === 'completed'): ?>
-                                <?php if ($leaderCount > 1): ?>
-                                    The election ended with a tie among the highest-vote candidates.
-                                <?php else: ?>
-                                    Final results are available for this completed election.
-                                <?php endif; ?>
-                            <?php else: ?>
-                                These are current standings. The leader may change before voting closes.
-                            <?php endif; ?>
                         </div>
 
                     </article>
@@ -1205,147 +1741,282 @@ a {
         <?php else: ?>
 
             <div class="empty">
-                <div class="empty-icon">📊</div>
-                <h3>Results Will Appear Here</h3>
+                <h3>No Results Available</h3>
                 <p>
-                    There are no active or completed elections with approved
-                    candidates to display at the moment.
+                    Results will be displayed here after an election
+                    has been completed and candidate votes are recorded.
                 </p>
             </div>
 
         <?php endif; ?>
+
     </section>
 
-    <!-- Voting History -->
-    <section class="section" id="history">
-        <div class="section-heading">
-            <div>
-                <h2>My Voting History</h2>
-                <p>Review your latest recorded votes.</p>
-            </div>
-        </div>
 
-        <div class="panel">
+    <!-- QUICK ACCESS -->
 
-            <?php if (count($history) > 0): ?>
-
-                <div class="table-wrap">
-                    <table class="history-table">
-                        <thead>
-                            <tr>
-                                <th>Election</th>
-                                <th>Category</th>
-                                <th>Vote Recorded</th>
-                                <th>Status</th>
-                            </tr>
-                        </thead>
-
-                        <tbody>
-                            <?php foreach ($history as $item): ?>
-                                <tr>
-                                    <td>
-                                        <strong><?= h($item['title']) ?></strong>
-
-                                        <div class="muted">
-                                            Voted for:
-                                            <?= h($item['candidate_name'] ?: 'Candidate record unavailable') ?>
-                                        </div>
-                                    </td>
-
-                                    <td>
-                                        <?= h($item['category'] ?: 'General') ?>
-                                    </td>
-
-                                    <td>
-                                        <?= h(formatDate($item['voted_at'])) ?>
-                                    </td>
-
-                                    <td>
-                                        <span class="status approved">
-                                            ✓ Vote Recorded
-                                        </span>
-                                    </td>
-                                </tr>
-                            <?php endforeach; ?>
-                        </tbody>
-                    </table>
-                </div>
-
-            <?php else: ?>
-
-                <div class="empty">
-                    <div class="empty-icon">📋</div>
-                    <h3>No Voting History Yet</h3>
-                    <p>
-                        Your submitted votes will appear here after you vote
-                        in an election.
-                    </p>
-                </div>
-
-            <?php endif; ?>
-
-        </div>
-    </section>
-
-    <!-- Quick Actions -->
     <section class="section">
+
         <div class="section-heading">
             <div>
-                <h2>Quick Actions</h2>
-                <p>Jump directly to the section you need.</p>
+                <h2>Quick Access</h2>
+                <p>
+                    Quickly navigate to important voter dashboard sections.
+                </p>
             </div>
         </div>
 
         <div class="quick-grid">
 
-            <a href="#elections" class="quick-card">
-                <div class="quick-icon">🗳️</div>
-                <div>
-                    <strong>Browse Elections</strong>
-                    <span>Explore active elections and available candidates.</span>
-                </div>
+            <a href="#profile" class="quick-card">
+                <div class="quick-icon">👤</div>
+                <h3>My Profile</h3>
+                <p>
+                    View your personal and College ID details.
+                </p>
+                <span>View Profile →</span>
             </a>
 
-            <a href="#upcoming" class="quick-card">
-                <div class="quick-icon">📅</div>
-                <div>
-                    <strong>Upcoming Elections</strong>
-                    <span>View future elections and their scheduled dates.</span>
-                </div>
+            <a href="#elections" class="quick-card">
+                <div class="quick-icon">🗳️</div>
+                <h3>Cast Your Vote</h3>
+                <p>
+                    Explore active elections and available candidates.
+                </p>
+                <span>View Elections →</span>
             </a>
 
             <a href="#history" class="quick-card">
-                <div class="quick-icon">📋</div>
-                <div>
-                    <strong>Voting History</strong>
-                    <span>Review your recently submitted votes.</span>
-                </div>
+                <div class="quick-icon">📄</div>
+                <h3>Voting History</h3>
+                <p>
+                    Review your previous voting records.
+                </p>
+                <span>View History →</span>
             </a>
 
             <a href="#results" class="quick-card">
                 <div class="quick-icon">📊</div>
-                <div>
-                    <strong>View Results</strong>
-                    <span>Check election standings and final results.</span>
-                </div>
-            </a>
-
-            <a href="../logout.php" class="quick-card">
-                <div class="quick-icon">↪</div>
-                <div>
-                    <strong>Logout</strong>
-                    <span>Securely sign out of your voter account.</span>
-                </div>
+                <h3>Election Results</h3>
+                <p>
+                    Check results of completed elections.
+                </p>
+                <span>View Results →</span>
             </a>
 
         </div>
+
+    </section>
+
+
+    <!-- HELP AND SUPPORT -->
+
+    <section class="section" id="help">
+
+        <div class="section-heading">
+            <div>
+                <h2>Help &amp; Support</h2>
+                <p>
+                    Find guidance for common voting and account-related questions.
+                </p>
+            </div>
+        </div>
+
+        <div class="help-grid">
+
+            <article class="help-card">
+                <div class="help-icon">🪪</div>
+                <h3>College ID Verification</h3>
+                <p>
+                    Your College ID must be approved by an administrator
+                    before you can vote.
+                </p>
+            </article>
+
+            <article class="help-card">
+                <div class="help-icon">🗳️</div>
+                <h3>How to Vote</h3>
+                <p>
+                    Open an active election, review the candidates,
+                    and submit your vote.
+                </p>
+            </article>
+
+            <article class="help-card">
+                <div class="help-icon">🔒</div>
+                <h3>One Vote Per Election</h3>
+                <p>
+                    Each registered voter can submit only one vote
+                    in each election.
+                </p>
+            </article>
+
+            <article class="help-card">
+                <div class="help-icon">📋</div>
+                <h3>Voting Confirmation</h3>
+                <p>
+                    After successful voting, check your voting history
+                    for the recorded vote ID and date.
+                </p>
+            </article>
+
+        </div>
+
+        <div class="support-contact">
+            <h3>Need Additional Help?</h3>
+            <p>
+                For account verification or voting-related issues,
+                please contact your college election administrator.
+            </p>
+        </div>
+
     </section>
 
 </main>
 
+
+</style>
+</head>
+
+<body>
+
+<!-- FOOTER -->
+
 <footer class="footer">
-    © <?= date('Y') ?> VotePortal | Online Voting System
+
+    <p>
+        © <?= date('Y') ?> <strong>VotePortal</strong>.
+        All Rights Reserved.
+    </p>
+
+    <p>
+        Secure Online Voting System
+    </p>
+
 </footer>
+
+<script>
+
+/* ==========================================
+   ELECTION COUNTDOWN
+========================================== */
+
+function updateCountdowns() {
+
+    const countdownElements = document.querySelectorAll(
+        '[data-countdown]'
+    );
+
+    countdownElements.forEach(function(element) {
+
+        const startValue = element.dataset.start;
+        const endValue = element.dataset.end;
+
+        const targetValue = startValue || endValue;
+
+        if (!targetValue) {
+            element.textContent = 'Schedule not available';
+            return;
+        }
+
+        const targetDate = new Date(targetValue).getTime();
+
+        if (isNaN(targetDate)) {
+            element.textContent = 'Schedule not available';
+            return;
+        }
+
+        const now = new Date().getTime();
+        const difference = targetDate - now;
+
+        if (difference <= 0) {
+
+            if (startValue) {
+                element.textContent = 'Election start time reached';
+            } else {
+                element.textContent = 'Voting time has ended';
+                element.classList.add('expired');
+            }
+
+            return;
+        }
+
+        const days = Math.floor(
+            difference / (1000 * 60 * 60 * 24)
+        );
+
+        const hours = Math.floor(
+            (difference % (1000 * 60 * 60 * 24)) /
+            (1000 * 60 * 60)
+        );
+
+        const minutes = Math.floor(
+            (difference % (1000 * 60 * 60)) /
+            (1000 * 60)
+        );
+
+        const seconds = Math.floor(
+            (difference % (1000 * 60)) / 1000
+        );
+
+        if (startValue) {
+
+            element.textContent =
+                'Starts in: ' +
+                days + 'd ' +
+                hours + 'h ' +
+                minutes + 'm ' +
+                seconds + 's';
+
+        } else {
+
+            element.textContent =
+                'Time remaining: ' +
+                days + 'd ' +
+                hours + 'h ' +
+                minutes + 'm ' +
+                seconds + 's';
+
+        }
+
+    });
+
+}
+
+updateCountdowns();
+
+setInterval(updateCountdowns, 1000);
+
+
+/* ==========================================
+   SMOOTH SCROLL FOR NAVIGATION
+========================================== */
+
+document.querySelectorAll('.nav-links a[href^="#"]').forEach(
+    function(link) {
+
+        link.addEventListener('click', function(event) {
+
+            const targetId = this.getAttribute('href');
+            const target = document.querySelector(targetId);
+
+            if (target) {
+
+                event.preventDefault();
+
+                target.scrollIntoView({
+                    behavior: 'smooth',
+                    block: 'start'
+                });
+
+            }
+
+        });
+
+    }
+);
+
+</script>
 
 </body>
 </html>
