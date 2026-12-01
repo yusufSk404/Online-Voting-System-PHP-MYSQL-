@@ -1,4 +1,3 @@
-
 <?php
 session_start();
 require_once '../config/db.php';
@@ -12,7 +11,6 @@ if (!isset($_SESSION['user_id']) || ($_SESSION['role'] ?? '') !== 'admin') {
 date_default_timezone_set('Asia/Kolkata');
 
 $name = trim((string)($_SESSION['name'] ?? 'Admin'));
-
 if ($name === '') {
     $name = 'Admin';
 }
@@ -28,7 +26,7 @@ if ($currentHour >= 5 && $currentHour < 12) {
     $timeGreeting = 'Good evening';
 }
 
-// Fetch Sir/Ma'am from database
+// Fetch Sir/Ma'am
 $honorific = '';
 
 $salutationStmt = $conn->prepare(
@@ -40,7 +38,6 @@ if ($salutationStmt) {
 
     if ($salutationStmt->execute()) {
         $salutationResult = $salutationStmt->get_result();
-
         if ($salutationRow = $salutationResult->fetch_assoc()) {
             $honorific = $salutationRow['salutation'] ?? '';
         }
@@ -61,58 +58,91 @@ function getDashboardCount($conn, $sql) {
     }
 
     $row = $result->fetch_assoc();
+    $result->free();
+
     return (int)($row['total'] ?? 0);
 }
 
-// Dashboard statistics
+// =====================================
+// DASHBOARD STATISTICS
+// =====================================
+
+// Total Elections
 $totalElections = getDashboardCount(
     $conn,
     "SELECT COUNT(*) AS total FROM elections"
 );
 
-$totalCandidates = getDashboardCount(
+// Registered Candidate Accounts
+$totalRegisteredCandidates = getDashboardCount(
+    $conn,
+    "SELECT COUNT(*) AS total
+     FROM users
+     WHERE role = 'candidate'"
+);
+
+// Total Election Applications
+$totalApplications = getDashboardCount(
     $conn,
     "SELECT COUNT(*) AS total FROM candidates"
 );
 
+// Registered Voters
 $totalVoters = getDashboardCount(
     $conn,
-    "SELECT COUNT(*) AS total FROM users WHERE role = 'voter'"
+    "SELECT COUNT(*) AS total
+     FROM users
+     WHERE role = 'voter'"
 );
 
+// Pending Candidate Applications
 $pendingCandidates = getDashboardCount(
     $conn,
-    "SELECT COUNT(*) AS total FROM candidates WHERE status = 'pending'"
+    "SELECT COUNT(*) AS total
+     FROM candidates
+     WHERE status = 'pending'"
 );
 
 // Election status statistics
 $activeElections = getDashboardCount(
     $conn,
-    "SELECT COUNT(*) AS total FROM elections WHERE status = 'active'"
+    "SELECT COUNT(*) AS total
+     FROM elections
+     WHERE status = 'active'"
 );
 
 $upcomingElections = getDashboardCount(
     $conn,
-    "SELECT COUNT(*) AS total FROM elections WHERE status = 'upcoming'"
+    "SELECT COUNT(*) AS total
+     FROM elections
+     WHERE status = 'upcoming'"
 );
 
 $completedElections = getDashboardCount(
     $conn,
-    "SELECT COUNT(*) AS total FROM elections WHERE status = 'completed'"
+    "SELECT COUNT(*) AS total
+     FROM elections
+     WHERE status = 'completed'"
 );
 
 $draftElections = getDashboardCount(
     $conn,
-    "SELECT COUNT(*) AS total FROM elections WHERE status = 'draft'"
+    "SELECT COUNT(*) AS total
+     FROM elections
+     WHERE status = 'draft'"
 );
 
 // Total Admins
 $totalAdmins = getDashboardCount(
     $conn,
-    "SELECT COUNT(*) AS total FROM users WHERE role = 'admin'"
+    "SELECT COUNT(*) AS total
+     FROM users
+     WHERE role = 'admin'"
 );
 
-// Recent elections
+// Recent Elections
+$recentElections = false;
+
 $recentElections = $conn->query(
     "SELECT id, title, status, start_date, end_date
      FROM elections
@@ -149,16 +179,13 @@ function formatDashboardDate($value) {
 
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
-
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
 <title>Admin Dashboard | VotePortal</title>
 
 <style>
-
 * {
     margin: 0;
     padding: 0;
@@ -486,7 +513,6 @@ th {
 /* MOBILE */
 
 @media (max-width: 700px) {
-
     .layout {
         flex-direction: column;
     }
@@ -557,9 +583,7 @@ th {
         grid-template-columns: 1fr;
     }
 }
-
 </style>
-
 </head>
 
 <body>
@@ -598,7 +622,9 @@ th {
                 👥 &nbsp; Manage Users
             </a>
 
-            <!-- NEW MANAGE ADMINS LINK -->
+            <a href="verify_students.php">
+                🛡️ &nbsp; Verify Student IDs
+            </a>
 
             <a href="manage_admins.php">
                 🛡️ &nbsp; Manage Admins
@@ -680,7 +706,19 @@ th {
                 <div class="stat-card">
                     <div class="stat-icon">♙</div>
                     <p>Total Candidates</p>
-                    <h3><?php echo $totalCandidates; ?></h3>
+                    <h3><?php echo $totalRegisteredCandidates; ?></h3>
+                    <div class="stat-note">
+                        Registered candidate accounts
+                    </div>
+                </div>
+
+                <div class="stat-card">
+                    <div class="stat-icon">📋</div>
+                    <p>Total Applications</p>
+                    <h3><?php echo $totalApplications; ?></h3>
+                    <div class="stat-note">
+                        Applications submitted for elections
+                    </div>
                 </div>
 
                 <div class="stat-card">
@@ -699,37 +737,45 @@ th {
                     <div class="stat-icon">🟢</div>
                     <p>Active Elections</p>
                     <h3><?php echo $activeElections; ?></h3>
-                    <div class="stat-note">Currently open for voting</div>
+                    <div class="stat-note">
+                        Currently open for voting
+                    </div>
                 </div>
 
                 <div class="stat-card">
                     <div class="stat-icon">📅</div>
                     <p>Upcoming Elections</p>
                     <h3><?php echo $upcomingElections; ?></h3>
-                    <div class="stat-note">Scheduled to start</div>
+                    <div class="stat-note">
+                        Scheduled to start
+                    </div>
                 </div>
 
                 <div class="stat-card">
                     <div class="stat-icon">🏁</div>
                     <p>Completed Elections</p>
                     <h3><?php echo $completedElections; ?></h3>
-                    <div class="stat-note">Voting period ended</div>
+                    <div class="stat-note">
+                        Voting period ended
+                    </div>
                 </div>
 
                 <div class="stat-card">
                     <div class="stat-icon">📝</div>
                     <p>Draft Elections</p>
                     <h3><?php echo $draftElections; ?></h3>
-                    <div class="stat-note">Not published yet</div>
+                    <div class="stat-note">
+                        Not published yet
+                    </div>
                 </div>
-
-                <!-- NEW ADMIN STATISTIC -->
 
                 <div class="stat-card">
                     <div class="stat-icon">🛡️</div>
                     <p>Total Admins</p>
                     <h3><?php echo $totalAdmins; ?></h3>
-                    <div class="stat-note">Authorized administrators</div>
+                    <div class="stat-note">
+                        Authorized administrators
+                    </div>
                 </div>
 
             </section>
@@ -745,12 +791,10 @@ th {
                 <div class="action-card">
                     <div class="action-icon">🗳️</div>
                     <h3>Create New Election</h3>
-
                     <p>
                         Create an election with its title,
                         description and schedule.
                     </p>
-
                     <a href="create_election.php" class="btn">
                         Create Election →
                     </a>
@@ -759,12 +803,10 @@ th {
                 <div class="action-card">
                     <div class="action-icon">📋</div>
                     <h3>Manage Elections</h3>
-
                     <p>
                         View elections and manage their
                         current status.
                     </p>
-
                     <a href="manage_elections.php" class="btn">
                         Manage Elections →
                     </a>
@@ -773,12 +815,10 @@ th {
                 <div class="action-card">
                     <div class="action-icon">👥</div>
                     <h3>Review Candidates</h3>
-
                     <p>
                         Review applications and approve
                         or reject candidates.
                     </p>
-
                     <a href="manage_candidates.php" class="btn">
                         Review Candidates →
                     </a>
@@ -787,12 +827,10 @@ th {
                 <div class="action-card">
                     <div class="action-icon">📊</div>
                     <h3>Election Results</h3>
-
                     <p>
                         View voting results after an
                         election is completed.
                     </p>
-
                     <a href="results.php" class="btn">
                         View Results →
                     </a>
@@ -801,29 +839,38 @@ th {
                 <div class="action-card">
                     <div class="action-icon">🔐</div>
                     <h3>Manage Users</h3>
-
                     <p>
                         View registered voters and candidates
                         and securely reset their passwords.
                     </p>
-
                     <a href="manage_users.php" class="btn">
                         Manage Users →
                     </a>
                 </div>
 
-                <!-- NEW MANAGE ADMINS CARD -->
+                <!-- VERIFY STUDENT IDS -->
+
+                <div class="action-card">
+                    <div class="action-icon">🛡️</div>
+                    <h3>Verify Student IDs</h3>
+                    <p>
+                        Review uploaded College ID cards,
+                        verify student identities, and
+                        approve or reject verification requests.
+                    </p>
+                    <a href="verify_students.php" class="btn">
+                        Verify Student IDs →
+                    </a>
+                </div>
 
                 <div class="action-card">
                     <div class="action-icon">🛡️</div>
                     <h3>Manage Admins</h3>
-
                     <p>
                         Create new administrator accounts,
                         view registered Admins and manage
                         their access securely.
                     </p>
-
                     <a href="manage_admins.php" class="btn">
                         Manage Admins →
                     </a>
@@ -857,7 +904,6 @@ th {
                         <?php while ($election = $recentElections->fetch_assoc()): ?>
 
                             <tr>
-
                                 <td>
                                     <?php echo h($election['title']); ?>
                                 </td>
@@ -875,7 +921,6 @@ th {
                                         <?php echo h(ucfirst($election['status'])); ?>
                                     </span>
                                 </td>
-
                             </tr>
 
                         <?php endwhile; ?>
