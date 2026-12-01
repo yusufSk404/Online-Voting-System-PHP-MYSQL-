@@ -1,4 +1,3 @@
-
 <?php
 session_start();
 require_once '../config/db.php';
@@ -30,9 +29,9 @@ function electionDate($date) {
         : 'Not specified';
 }
 
-// Get candidate account
+// Get candidate account details
 $stmt = $conn->prepare(
-    "SELECT id, name, email, profile_image
+    "SELECT id, name, email, profile_image, college_id, verification_status
      FROM users
      WHERE id = ?"
 );
@@ -47,8 +46,12 @@ if (!$user) {
     exit;
 }
 
-// Upload or remove profile picture
+// ========================================
+// PROFILE PHOTO UPLOAD / REMOVE
+// ========================================
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+
     $token = $_POST['csrf_token'] ?? '';
 
     if (
@@ -57,23 +60,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     ) {
         $message = 'Invalid request. Please refresh the page.';
         $messageType = 'error';
+
     } else {
+
         $action = $_POST['action'] ?? '';
 
         if ($action === 'upload') {
+
             if (
                 !isset($_FILES['profile_image']) ||
                 $_FILES['profile_image']['error'] !== UPLOAD_ERR_OK
             ) {
                 $message = 'Please select a photo to upload.';
                 $messageType = 'error';
+
             } elseif ($_FILES['profile_image']['size'] > 2 * 1024 * 1024) {
+
                 $message = 'Photo size must be 2 MB or less.';
                 $messageType = 'error';
+
             } elseif (!is_uploaded_file($_FILES['profile_image']['tmp_name'])) {
+
                 $message = 'Invalid uploaded file.';
                 $messageType = 'error';
+
             } else {
+
                 $tmpFile = $_FILES['profile_image']['tmp_name'];
                 $imageInfo = @getimagesize($tmpFile);
                 $mime = $imageInfo['mime'] ?? '';
@@ -85,9 +97,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ];
 
                 if (!$imageInfo || !isset($allowedTypes[$mime])) {
+
                     $message = 'Only JPG, PNG and WEBP images are allowed.';
                     $messageType = 'error';
+
                 } else {
+
                     if (
                         !is_dir($uploadDir) &&
                         !mkdir($uploadDir, 0755, true) &&
@@ -98,6 +113,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
 
                     if ($messageType !== 'error') {
+
                         $fileName = 'profile_' . $userId . '_' .
                             bin2hex(random_bytes(12)) . '.' .
                             $allowedTypes[$mime];
@@ -106,18 +122,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $relativePath = 'uploads/profiles/' . $fileName;
 
                         if (move_uploaded_file($tmpFile, $destination)) {
+
                             $update = $conn->prepare(
                                 "UPDATE users
                                  SET profile_image = ?
                                  WHERE id = ?"
                             );
+
                             $update->bind_param("si", $relativePath, $userId);
 
                             if ($update->execute()) {
+
                                 $oldImage = $user['profile_image'] ?? '';
                                 $prefix = 'uploads/profiles/';
 
                                 if (strpos($oldImage, $prefix) === 0) {
+
                                     $oldName = substr($oldImage, strlen($prefix));
 
                                     if (
@@ -135,21 +155,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                                 $user['profile_image'] = $relativePath;
                                 $message = 'Profile picture uploaded successfully!';
+
                             } else {
+
                                 @unlink($destination);
                                 $message = 'Could not save the image in the database.';
                                 $messageType = 'error';
                             }
 
                             $update->close();
+
                         } else {
+
                             $message = 'Upload failed. Check folder permissions.';
                             $messageType = 'error';
                         }
                     }
                 }
             }
+
         } elseif ($action === 'remove') {
+
             $oldImage = $user['profile_image'] ?? '';
 
             $update = $conn->prepare(
@@ -157,15 +183,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                  SET profile_image = NULL
                  WHERE id = ?"
             );
+
             $update->bind_param("i", $userId);
 
             if ($update->execute()) {
+
                 $prefix = 'uploads/profiles/';
 
                 if (strpos($oldImage, $prefix) === 0) {
+
                     $oldName = substr($oldImage, strlen($prefix));
 
                     if ($oldName !== '' && basename($oldName) === $oldName) {
+
                         $oldPath = $uploadDir . $oldName;
 
                         if (is_file($oldPath)) {
@@ -176,7 +206,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $user['profile_image'] = null;
                 $message = 'Profile picture removed successfully.';
+
             } else {
+
                 $message = 'Could not remove the profile picture.';
                 $messageType = 'error';
             }
@@ -186,39 +218,57 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-// Resolve profile picture URL
+// ========================================
+// RESOLVE PROFILE PICTURE
+// ========================================
+
 $profileImageUrl = '';
 $profileImage = $user['profile_image'] ?? '';
 $prefix = 'uploads/profiles/';
 
 if (is_string($profileImage) && strpos($profileImage, $prefix) === 0) {
+
     $imageFileName = substr($profileImage, strlen($prefix));
 
     if (
         $imageFileName !== '' &&
         basename($imageFileName) === $imageFileName
     ) {
+
         $imagePath = $uploadDir . $imageFileName;
 
         if (is_file($imagePath)) {
+
             $profileImageUrl = '../uploads/profiles/' .
                 rawurlencode($imageFileName);
+
         } else {
+
             $message = 'Your saved photo file could not be found. Please upload it again.';
             $messageType = 'error';
         }
     }
 }
 
+// ========================================
+// CANDIDATE PROFILE INFORMATION
+// ========================================
+
 $name = $user['name'] ?? 'Candidate';
 $email = $user['email'] ?? '';
+$collegeId = $user['college_id'] ?? '';
+$verificationStatus = $user['verification_status'] ?? 'pending';
+
 $initial = strtoupper(substr(trim($name), 0, 1));
 
 if ($initial === '') {
     $initial = 'C';
 }
 
-// Candidate application statistics
+// ========================================
+// APPLICATION STATISTICS
+// ========================================
+
 $totalApplications = 0;
 $approvedApplications = 0;
 $pendingApplications = 0;
@@ -232,19 +282,26 @@ $stmt = $conn->prepare(
      FROM candidates
      WHERE user_id = ?"
 );
+
 $stmt->bind_param("i", $userId);
 $stmt->execute();
+
 $stats = $stmt->get_result()->fetch_assoc();
+
 $stmt->close();
 
 if ($stats) {
+
     $totalApplications = (int)$stats['total'];
     $approvedApplications = (int)$stats['approved'];
     $pendingApplications = (int)$stats['pending'];
     $rejectedApplications = (int)$stats['rejected'];
 }
 
-// Recent applications
+// ========================================
+// RECENT APPLICATIONS
+// ========================================
+
 $stmt = $conn->prepare(
     "SELECT c.status, c.applied_at, e.title, e.category,
             e.start_date, e.end_date
@@ -254,12 +311,18 @@ $stmt = $conn->prepare(
      ORDER BY c.applied_at DESC
      LIMIT 5"
 );
+
 $stmt->bind_param("i", $userId);
 $stmt->execute();
+
 $applications = $stmt->get_result();
+
 $stmt->close();
 
-// Elections accepting candidate applications
+// ========================================
+// ELECTIONS ACCEPTING APPLICATIONS
+// ========================================
+
 $stmt = $conn->prepare(
     "SELECT e.id, e.title, e.category, e.description,
             e.start_date, e.end_date
@@ -275,12 +338,18 @@ $stmt = $conn->prepare(
      ORDER BY e.start_date ASC
      LIMIT 5"
 );
+
 $stmt->bind_param("i", $userId);
 $stmt->execute();
+
 $availableElections = $stmt->get_result();
+
 $stmt->close();
 
-// Elections currently open for voting
+// ========================================
+// ELECTIONS OPEN FOR VOTING
+// ========================================
+
 $stmt = $conn->prepare(
     "SELECT
         e.id,
@@ -301,19 +370,27 @@ $stmt = $conn->prepare(
        AND e.end_date >= NOW()
      ORDER BY e.end_date ASC"
 );
+
 $stmt->bind_param("i", $userId);
 $stmt->execute();
+
 $votingElections = $stmt->get_result();
+
 $stmt->close();
 ?>
+
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
+
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
     <title>Candidate Dashboard | VotePortal</title>
 
     <style>
+
         :root {
             --cream: #fff8f0;
             --peach: #f9e4d7;
@@ -482,6 +559,51 @@ $stmt->close();
             border-radius: 30px;
             font-size: 12px;
             font-weight: bold;
+        }
+
+        .identity-details {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-top: 12px;
+        }
+
+        .identity-item {
+            background: #fffaf6;
+            border: 1px solid var(--border);
+            border-radius: 9px;
+            padding: 9px 12px;
+            font-size: 13px;
+            color: var(--muted);
+        }
+
+        .identity-item strong {
+            color: var(--text);
+            margin-left: 4px;
+        }
+
+        .verification-status {
+            display: inline-block;
+            padding: 6px 10px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: bold;
+            text-transform: capitalize;
+        }
+
+        .verification-status.verified {
+            color: #21633d;
+            background: #e2f4e7;
+        }
+
+        .verification-status.pending {
+            color: #895c0c;
+            background: #fff0cb;
+        }
+
+        .verification-status.rejected {
+            color: #a12d2d;
+            background: #ffe3e3;
         }
 
         .photo-actions {
@@ -686,6 +808,7 @@ $stmt->close();
         }
 
         @media (max-width: 800px) {
+
             .stats {
                 grid-template-columns: repeat(2, minmax(0, 1fr));
             }
@@ -700,6 +823,7 @@ $stmt->close();
         }
 
         @media (max-width: 480px) {
+
             .container {
                 width: 94%;
                 margin-top: 22px;
@@ -736,12 +860,15 @@ $stmt->close();
                 font-size: 24px;
             }
         }
+
     </style>
+
 </head>
 
 <body>
 
 <nav class="navbar">
+
     <a href="dashboard.php" class="brand">VotePortal</a>
 
     <div class="nav-links">
@@ -749,40 +876,87 @@ $stmt->close();
         <a href="apply.php">Apply for Election</a>
         <a href="../logout.php" class="logout">Logout</a>
     </div>
+
 </nav>
 
 <main class="container">
 
     <?php if ($message !== ''): ?>
+
         <div class="notice <?= h($messageType) ?>">
             <?= h($message) ?>
         </div>
+
     <?php endif; ?>
 
     <div class="welcome">
+
         <h1>Candidate Dashboard</h1>
-        <p>Manage your profile, track your applications, explore elections and cast your vote.</p>
+
+        <p>
+            Manage your profile, track your applications,
+            explore elections and cast your vote.
+        </p>
+
     </div>
 
-    <!-- Candidate profile -->
+    <!-- CANDIDATE PROFILE -->
+
     <section class="profile-card">
 
         <div class="avatar">
+
             <?php if ($profileImageUrl !== ''): ?>
+
                 <img
                     src="<?= h($profileImageUrl) ?>"
                     alt="Candidate profile picture"
                     onerror="this.style.display='none'; this.parentElement.textContent='<?= h($initial) ?>';"
                 >
+
             <?php else: ?>
+
                 <?= h($initial) ?>
+
             <?php endif; ?>
+
         </div>
 
         <div class="profile-details">
+
             <h2><?= h($name) ?></h2>
+
             <p><?= h($email) ?></p>
+
             <span class="profile-label">Candidate Account</span>
+
+            <!-- COLLEGE ID AND VERIFICATION STATUS -->
+
+            <div class="identity-details">
+
+                <div class="identity-item">
+
+                    College ID:
+
+                    <strong>
+                        <?= $collegeId !== '' ? h($collegeId) : 'Not added' ?>
+                    </strong>
+
+                </div>
+
+                <div class="identity-item">
+
+                    ID Verification:
+
+                    <span class="verification-status <?= h($verificationStatus) ?>">
+                        <?= h(ucfirst($verificationStatus)) ?>
+                    </span>
+
+                </div>
+
+            </div>
+
+            <!-- PROFILE PHOTO UPLOAD -->
 
             <form
                 method="POST"
@@ -790,11 +964,13 @@ $stmt->close();
                 class="photo-actions"
                 id="photoForm"
             >
+
                 <input
                     type="hidden"
                     name="csrf_token"
                     value="<?= h($_SESSION['profile_csrf']) ?>"
                 >
+
                 <input type="hidden" name="action" value="upload">
 
                 <input
@@ -806,22 +982,37 @@ $stmt->close();
                     required
                 >
 
-                <button type="button" class="btn btn-primary" id="choosePhotoBtn">
+                <button
+                    type="button"
+                    class="btn btn-primary"
+                    id="choosePhotoBtn"
+                >
                     <?= $profileImageUrl !== '' ? 'Change Picture' : 'Add Profile Picture' ?>
                 </button>
 
-                <button type="submit" class="btn btn-light" id="uploadBtn" hidden>
+                <button
+                    type="submit"
+                    class="btn btn-light"
+                    id="uploadBtn"
+                    hidden
+                >
                     Upload Photo
                 </button>
+
             </form>
 
+            <!-- REMOVE PROFILE PHOTO -->
+
             <?php if ($profileImageUrl !== ''): ?>
+
                 <form method="POST" class="photo-actions" id="removePhotoForm">
+
                     <input
                         type="hidden"
                         name="csrf_token"
                         value="<?= h($_SESSION['profile_csrf']) ?>"
                     >
+
                     <input type="hidden" name="action" value="remove">
 
                     <button
@@ -831,17 +1022,23 @@ $stmt->close();
                     >
                         Remove Photo
                     </button>
+
                 </form>
+
             <?php endif; ?>
 
             <p style="font-size:12px; margin-top:10px;">
                 Accepted formats: JPG, PNG, WEBP. Maximum size: 2 MB.
             </p>
+
         </div>
+
     </section>
 
-    <!-- Application statistics -->
+    <!-- APPLICATION STATISTICS -->
+
     <section class="stats">
+
         <div class="stat-card">
             <p>Total Applications</p>
             <h3><?= $totalApplications ?></h3>
@@ -861,18 +1058,23 @@ $stmt->close();
             <p>Rejected</p>
             <h3><?= $rejectedApplications ?></h3>
         </div>
+
     </section>
 
-    <!-- Elections currently open for voting -->
+    <!-- ELECTIONS OPEN FOR VOTING -->
+
     <section class="section">
+
         <div class="section-heading">
             <h2>Available Elections for Voting</h2>
         </div>
 
         <div class="election-grid">
+
             <?php if ($votingElections->num_rows > 0): ?>
 
                 <?php while ($voteElection = $votingElections->fetch_assoc()): ?>
+
                     <article class="election-card">
 
                         <div class="category">
@@ -890,6 +1092,7 @@ $stmt->close();
 
                         <p>
                             Voting closes:
+
                             <strong>
                                 <?= h(electionDate($voteElection['end_date'])) ?>
                             </strong>
@@ -897,7 +1100,9 @@ $stmt->close();
 
                         <?php if ((int)$voteElection['already_voted'] === 1): ?>
 
-                            <span class="status voted">Vote Submitted</span>
+                            <span class="status voted">
+                                Vote Submitted
+                            </span>
 
                         <?php else: ?>
 
@@ -911,29 +1116,44 @@ $stmt->close();
                         <?php endif; ?>
 
                     </article>
+
                 <?php endwhile; ?>
 
             <?php else: ?>
 
                 <div class="panel empty" style="grid-column:1/-1;">
+
                     No elections are currently open for voting.
                     Please check again when an election becomes active.
+
                 </div>
 
             <?php endif; ?>
+
         </div>
+
     </section>
 
-    <!-- Recent applications -->
+    <!-- RECENT APPLICATIONS -->
+
     <section class="section">
+
         <div class="section-heading">
+
             <h2>My Recent Applications</h2>
-            <a href="apply.php" class="btn btn-primary">Apply Now</a>
+
+            <a href="apply.php" class="btn btn-primary">
+                Apply Now
+            </a>
+
         </div>
 
         <div class="panel table-wrap">
+
             <?php if ($applications->num_rows > 0): ?>
+
                 <table>
+
                     <thead>
                         <tr>
                             <th>Election</th>
@@ -944,44 +1164,72 @@ $stmt->close();
                     </thead>
 
                     <tbody>
+
                         <?php while ($app = $applications->fetch_assoc()): ?>
+
                             <tr>
+
                                 <td><?= h($app['title']) ?></td>
+
                                 <td><?= h($app['category'] ?: 'General') ?></td>
+
                                 <td>
                                     <?= !empty($app['applied_at'])
                                         ? h(date('d M Y', strtotime($app['applied_at'])))
                                         : '—' ?>
                                 </td>
+
                                 <td>
+
                                     <span class="status <?= h($app['status']) ?>">
                                         <?= h($app['status']) ?>
                                     </span>
+
                                 </td>
+
                             </tr>
+
                         <?php endwhile; ?>
+
                     </tbody>
+
                 </table>
+
             <?php else: ?>
+
                 <div class="empty">
+
                     You haven't applied for any elections yet.<br>
                     Click "Apply Now" to get started.
+
                 </div>
+
             <?php endif; ?>
+
         </div>
+
     </section>
 
-    <!-- Elections available for candidate applications -->
+    <!-- AVAILABLE ELECTIONS FOR APPLICATION -->
+
     <section class="section">
+
         <div class="section-heading">
+
             <h2>Available Elections</h2>
-            <a href="apply.php" class="btn btn-light">View All</a>
+
+            <a href="apply.php" class="btn btn-light">
+                View All
+            </a>
+
         </div>
 
         <div class="election-grid">
+
             <?php if ($availableElections->num_rows > 0): ?>
 
                 <?php while ($election = $availableElections->fetch_assoc()): ?>
+
                     <article class="election-card">
 
                         <div class="category">
@@ -992,20 +1240,26 @@ $stmt->close();
 
                         <p>
                             <?php
+
                             $description = $election['description'] ?? '';
+
                             echo h(
                                 strlen($description) > 130
                                     ? substr($description, 0, 130) . '...'
                                     : ($description ?: 'No description available.')
                             );
+
                             ?>
                         </p>
 
                         <p>
+
                             Application deadline:
+
                             <strong>
                                 <?= h(electionDate($election['end_date'])) ?>
                             </strong>
+
                         </p>
 
                         <a href="apply.php" class="btn btn-primary">
@@ -1013,25 +1267,33 @@ $stmt->close();
                         </a>
 
                     </article>
+
                 <?php endwhile; ?>
 
             <?php else: ?>
 
                 <div class="panel empty" style="grid-column:1/-1;">
+
                     No new elections are available for application right now.
+
                 </div>
 
             <?php endif; ?>
+
         </div>
+
     </section>
 
 </main>
 
 <footer>
+
     © <?= date('Y') ?> VotePortal. Secure and transparent voting.
+
 </footer>
 
 <script>
+
     const photoInput = document.getElementById('profileImageInput');
     const chooseButton = document.getElementById('choosePhotoBtn');
     const uploadButton = document.getElementById('uploadBtn');
@@ -1042,38 +1304,56 @@ $stmt->close();
     });
 
     photoInput.addEventListener('change', function () {
+
         if (!photoInput.files.length) {
             uploadButton.hidden = true;
             return;
         }
 
         const file = photoInput.files[0];
-        const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
+
+        const allowedTypes = [
+            'image/jpeg',
+            'image/png',
+            'image/webp'
+        ];
 
         if (!allowedTypes.includes(file.type)) {
+
             alert('Please select a JPG, PNG or WEBP image.');
+
             photoInput.value = '';
             uploadButton.hidden = true;
+
             return;
         }
 
         if (file.size > 2 * 1024 * 1024) {
+
             alert('Image size must be 2 MB or less.');
+
             photoInput.value = '';
             uploadButton.hidden = true;
+
             return;
         }
 
         chooseButton.textContent = file.name;
         uploadButton.hidden = false;
+
     });
 
     photoForm.addEventListener('submit', function (event) {
+
         if (!photoInput.files.length) {
+
             event.preventDefault();
+
             alert('Please select a profile picture first.');
         }
+
     });
+
 </script>
 
 </body>
