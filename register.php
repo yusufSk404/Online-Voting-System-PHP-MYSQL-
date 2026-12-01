@@ -1,4 +1,3 @@
-
 <?php
 session_start();
 require_once 'config/db.php';
@@ -21,23 +20,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register'])) {
         !hash_equals($_SESSION['csrf_token'], $submittedToken)
     ) {
         $error = "Invalid request. Please refresh the page and try again.";
+
     } else {
 
         $name = trim($_POST['name'] ?? '');
         $email = trim($_POST['email'] ?? '');
+        $collegeId = strtoupper(trim($_POST['college_id'] ?? ''));
         $password = $_POST['password'] ?? '';
         $role = $_POST['role'] ?? '';
 
+        $uploadedFilePath = null;
+
         // Server-side validation
-        if ($name === '' || $email === '' || $password === '') {
+        if (
+            $name === '' ||
+            $email === '' ||
+            $collegeId === '' ||
+            $password === ''
+        ) {
             $error = "Please fill in all required fields.";
 
         } elseif (strlen($name) > 100) {
             $error = "Name must not exceed 100 characters.";
 
-        } elseif (strlen($email) > 150 ||
-                  !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        } elseif (
+            strlen($email) > 150 ||
+            !filter_var($email, FILTER_VALIDATE_EMAIL)
+        ) {
             $error = "Please enter a valid email address.";
+
+        } elseif (
+            !preg_match('/^[A-Z0-9\/_-]{3,50}$/', $collegeId)
+        ) {
+            $error = "Please enter a valid College ID.";
 
         } elseif (!is_string($password) || strlen($password) < 8) {
             $error = "Password must contain at least 8 characters.";
@@ -45,82 +60,193 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register'])) {
         } elseif (!in_array($role, ['voter', 'candidate'], true)) {
             $error = "Please select a valid account type.";
 
+        } elseif (
+            !isset($_FILES['college_id_card']) ||
+            $_FILES['college_id_card']['error'] !== UPLOAD_ERR_OK
+        ) {
+            $error = "Please upload your College ID card.";
+
         } else {
 
             try {
 
+                // Check file size (maximum 2 MB)
+                $maxFileSize = 2 * 1024 * 1024;
+
+                if ($_FILES['college_id_card']['size'] > $maxFileSize) {
+                    throw new Exception("College ID image must not exceed 2 MB.");
+                }
+
+                // Verify actual image MIME type
+                $tmpFile = $_FILES['college_id_card']['tmp_name'];
+
+                if (!is_uploaded_file($tmpFile)) {
+                    throw new Exception("Invalid file upload.");
+                }
+
+                $imageInfo = getimagesize($tmpFile);
+
+                if ($imageInfo === false) {
+                    throw new Exception("Uploaded file is not a valid image.");
+                }
+
+                $allowedMimeTypes = [
+                    'image/jpeg' => 'jpg',
+                    'image/png' => 'png'
+                ];
+
+                $finfo = finfo_open(FILEINFO_MIME_TYPE);
+                $mimeType = finfo_file($finfo, $tmpFile);
+                finfo_close($finfo);
+
+                if (!isset($allowedMimeTypes[$mimeType])) {
+                    throw new Exception("Only JPG, JPEG and PNG images are allowed.");
+                }
+
+                if ($imageInfo[0] > 5000 || $imageInfo[1] > 5000) {
+                    throw new Exception("Image dimensions are too large.");
+                }
+
                 // Check duplicate email
-                $check = $conn->prepare(
+                $checkEmail = $conn->prepare(
                     "SELECT id FROM users WHERE email = ? LIMIT 1"
                 );
 
-                if (!$check) {
+                if (!$checkEmail) {
                     throw new Exception("Database query preparation failed.");
                 }
 
-                $check->bind_param("s", $email);
-                $check->execute();
-                $check->store_result();
+                $checkEmail->bind_param("s", $email);
+                $checkEmail->execute();
+                $checkEmail->store_result();
 
-                if ($check->num_rows > 0) {
+                if ($checkEmail->num_rows > 0) {
+                    $checkEmail->close();
+                    throw new Exception("Email already registered. Please login.");
+                }
 
-                    $error = "Email already registered. Please login.";
-                    $check->close();
+                $checkEmail->close();
+
+                // Check duplicate College ID
+                $checkCollegeId = $conn->prepare(
+                    "SELECT id FROM users WHERE college_id = ? LIMIT 1"
+                );
+
+                if (!$checkCollegeId) {
+                    throw new Exception("College ID verification query failed.");
+                }
+
+                $checkCollegeId->bind_param("s", $collegeId);
+                $checkCollegeId->execute();
+                $checkCollegeId->store_result();
+
+                if ($checkCollegeId->num_rows > 0) {
+                    $checkCollegeId->close();
+                    throw new Exception("This College ID is already registered.");
+                }
+
+                $checkCollegeId->close();
+
+                // Hash password
+                $hashedPassword = password_hash(
+                    $password,
+                    PASSWORD_DEFAULT
+                );
+
+                if ($hashedPassword === false) {
+                    throw new Exception("Password hashing failed.");
+                }
+
+                // Create private upload directory
+                $uploadDirectory = __DIR__ . '/uploads/student_ids/';
+
+                if (
+                    !is_dir($uploadDirectory) &&
+                    !mkdir($uploadDirectory, 0750, true)
+                ) {
+                    throw new Exception("Unable to create ID upload directory.");
+                }
+
+                // Block direct web access to uploaded ID cards
+                $htaccessPath = $uploadDirectory . '.htaccess';
+
+                if (!file_exists($htaccessPath)) {
+                    $htaccessContent =
+                        "Require all denied\n" .
+                        "<IfModule mod_access_compat.c>\n" .
+                        "    Deny from all\n" .
+                        "</IfModule>\n";
+
+                    if (file_put_contents($htaccessPath, $htaccessContent) === false) {
+                        throw new Exception("Unable to secure ID upload directory.");
+                    }
+                }
+
+                // Generate random filename
+                $extension = $allowedMimeTypes[$mimeType];
+                $randomFileName = bin2hex(random_bytes(20)) . '.' . $extension;
+
+                $destination = $uploadDirectory . $randomFileName;
+
+                if (!move_uploaded_file($tmpFile, $destination)) {
+                    throw new Exception("Unable to upload College ID card.");
+                }
+
+                $uploadedFilePath = 'uploads/student_ids/' . $randomFileName;
+
+                // Insert new user with pending verification
+                $stmt = $conn->prepare(
+                    "INSERT INTO users
+                    (
+                        name,
+                        email,
+                        password,
+                        role,
+                        college_id,
+                        id_card_path,
+                        verification_status
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending')"
+                );
+
+                if (!$stmt) {
+                    throw new Exception("Registration query preparation failed.");
+                }
+
+                $stmt->bind_param(
+                    "ssssss",
+                    $name,
+                    $email,
+                    $hashedPassword,
+                    $role,
+                    $collegeId,
+                    $uploadedFilePath
+                );
+
+                if ($stmt->execute()) {
+
+                    $success = "Registration successful! Your College ID verification is pending. You can login after Admin approval.";
+
+                    // Clear uploaded path from cleanup variable
+                    $uploadedFilePath = null;
+
+                    // Clear sensitive form values
+                    $_POST = [];
+
+                    // Generate fresh CSRF token
+                    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 
                 } else {
-
-                    $check->close();
-
-                    // Hash password
-                    $hashedPassword = password_hash(
-                        $password,
-                        PASSWORD_DEFAULT
-                    );
-
-                    if ($hashedPassword === false) {
-                        throw new Exception("Password hashing failed.");
-                    }
-
-                    // Insert new user
-                    $stmt = $conn->prepare(
-                        "INSERT INTO users (name, email, password, role)
-                         VALUES (?, ?, ?, ?)"
-                    );
-
-                    if (!$stmt) {
-                        throw new Exception("Registration query preparation failed.");
-                    }
-
-                    $stmt->bind_param(
-                        "ssss",
-                        $name,
-                        $email,
-                        $hashedPassword,
-                        $role
-                    );
-
-                    if ($stmt->execute()) {
-
-                        $success = "Registration successful! Please login.";
-
-                        // Clear sensitive form values
-                        $_POST = [];
-
-                        // Generate a fresh CSRF token
-                        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
-
-                    } else {
-                        $error = "Registration failed. Please try again.";
-                    }
-
-                    $stmt->close();
+                    throw new Exception("Registration failed. Please try again.");
                 }
+
+                $stmt->close();
 
             } catch (mysqli_sql_exception $ex) {
 
-                // Handle duplicate email race condition
+                // Handle duplicate email or College ID race condition
                 if ($ex->getCode() === 1062) {
-                    $error = "Email already registered. Please login.";
+                    $error = "Email or College ID is already registered.";
                 } else {
                     error_log("VotePortal registration error: " . $ex->getMessage());
                     $error = "Unable to create your account. Please try again.";
@@ -129,7 +255,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register'])) {
             } catch (Exception $ex) {
 
                 error_log("VotePortal registration error: " . $ex->getMessage());
-                $error = "Unable to create your account. Please try again.";
+                $error = $ex->getMessage();
+
+            } finally {
+
+                // Remove uploaded file if database registration failed
+                if ($uploadedFilePath !== null) {
+                    $fullPath = __DIR__ . '/' . $uploadedFilePath;
+
+                    if (is_file($fullPath)) {
+                        unlink($fullPath);
+                    }
+                }
             }
         }
     }
@@ -318,6 +455,29 @@ input:focus, select:focus {
     box-shadow: 0 0 0 3px #FFEDD5;
 }
 
+input[type="file"] {
+    font-size: 13px;
+    padding: 11px;
+}
+
+.help-text {
+    font-size: 12px;
+    color: #78716C;
+    margin-top: 7px;
+    line-height: 1.5;
+}
+
+.verification-note {
+    background: #FFF7ED;
+    border: 1px solid #FED7AA;
+    color: #9A3412;
+    padding: 12px;
+    border-radius: 8px;
+    margin-top: 18px;
+    font-size: 13px;
+    line-height: 1.6;
+}
+
 .submit-btn {
     width: 100%;
     padding: 14px;
@@ -384,7 +544,6 @@ input:focus, select:focus {
     .form-card {
         padding: 25px 20px;
     }
-
 }
 
 </style>
@@ -430,7 +589,7 @@ input:focus, select:focus {
 
             <div class="feature">
                 <div class="feature-icon">♙</div>
-                Easy candidate selection
+                College ID verification
             </div>
 
             <div class="feature">
@@ -462,12 +621,13 @@ input:focus, select:focus {
 
             <div class="message success">
                 <?= htmlspecialchars($success, ENT_QUOTES, 'UTF-8') ?>
-                <a href="login.php">Login here</a>
+                <br>
+                <a href="login.php">Go to Login</a>
             </div>
 
         <?php endif; ?>
 
-        <form method="POST" action="">
+        <form method="POST" action="" enctype="multipart/form-data">
 
             <input
                 type="hidden"
@@ -486,6 +646,23 @@ input:focus, select:focus {
                 value="<?= htmlspecialchars($_POST['name'] ?? '', ENT_QUOTES, 'UTF-8') ?>"
                 required
             >
+
+            <label for="college_id">College ID Number</label>
+
+            <input
+                type="text"
+                id="college_id"
+                name="college_id"
+                placeholder="Enter your College ID"
+                maxlength="50"
+                pattern="[A-Za-z0-9/_-]{3,50}"
+                value="<?= htmlspecialchars($_POST['college_id'] ?? '', ENT_QUOTES, 'UTF-8') ?>"
+                required
+            >
+
+            <p class="help-text">
+                Enter the exact College ID printed on your college ID card.
+            </p>
 
             <label for="email">Email Address</label>
 
@@ -510,11 +687,27 @@ input:focus, select:focus {
                 required
             >
 
+            <label for="college_id_card">Upload College ID Card</label>
+
+            <input
+                type="file"
+                id="college_id_card"
+                name="college_id_card"
+                accept=".jpg,.jpeg,.png,image/jpeg,image/png"
+                required
+            >
+
+            <p class="help-text">
+                Upload a clear image of your College ID card.
+                Accepted formats: JPG, JPEG and PNG. Maximum size: 2 MB.
+            </p>
+
             <label for="role">Register As</label>
 
             <select id="role" name="role" required>
 
-                <option value="" disabled selected>
+                <option value="" disabled
+                    <?= empty($_POST['role']) ? 'selected' : '' ?>>
                     Select account type
                 </option>
 
@@ -529,6 +722,13 @@ input:focus, select:focus {
                 </option>
 
             </select>
+
+            <div class="verification-note">
+                <strong>Important:</strong>
+                Your account will remain pending until an Admin
+                verifies your College ID card. You will be able to
+                participate after verification approval.
+            </div>
 
             <button type="submit" name="register" class="submit-btn">
                 Create My Account →
